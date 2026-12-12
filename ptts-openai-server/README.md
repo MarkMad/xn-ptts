@@ -20,7 +20,7 @@ docker run -p 8880:8880 -v "$MODEL_DIR:/models:ro" \
   ghcr.io/gradium-ai/ptts-openai-server
 ```
 
-The image contains the server and no model weights. It is built for `linux/amd64` and `linux/arm64`. On an x86 CPU without AVX2 it runs a slower build made for such CPUs, and says so when it starts. Every model supplies its own `config.json` and `tokenizer.json`.
+The image contains the server and no model weights. It is built for `linux/amd64` and `linux/arm64`, and runs on the CPU; for a GPU, see [Vulkan](#vulkan). On an x86 CPU without AVX2 it runs a slower build made for such CPUs, and says so when it starts. Every model supplies its own `config.json` and `tokenizer.json`.
 
 To serve another model from HF, set `PTTS_MODEL=hf://OWNER/MODEL@COMMIT_SHA`, for example `PTTS_MODEL=hf://gradium/phonon-40m-fr` with `PTTS_LANG=fr`. In a YAML file, quote Norwegian's code (`PTTS_LANG: "no"`) or write `nb`, since a bare `no` is YAML for false. Set `HF_TOKEN` for a gated or private repo. The Phonon 40m models are gated: accept the terms on the model's Hugging Face page first. The image uses `/home/phonon/.cache/huggingface` as its writable `HF_HOME`. The Hub Compose file mounts a named volume there, so downloads survive container replacement.
 
@@ -46,6 +46,24 @@ With `-e PTTS_ASR_MODEL=hf://OWNER/MODEL` (or a mounted export folder) the image
 
 To build the image yourself, from the repository root: `docker build -f ptts-openai-server/Dockerfile -t ptts-openai-server .`
 
+### Vulkan
+
+The `-vulkan` tags (`latest-vulkan`, `<version>-vulkan`, `main-vulkan`) are the same server built with the Vulkan backend, for a host whose GPU is stronger than its CPU. It runs text-to-speech on the GPU with f32 weights, so leave `PTTS_QUANT` unset: with q8 weights `PTTS_DEVICE=auto` runs on the CPU. Speech-to-text stays on the CPU. Pass the GPU into the container. On AMD or Intel, pass `/dev/dri`, with the host's `render` group, since the server does not run as root:
+
+```bash
+docker run -p 8880:8880 --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" \
+  -e PTTS_LANG=en ghcr.io/gradium-ai/ptts-openai-server:latest-vulkan
+```
+
+On NVIDIA, install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), write its [CDI](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html) description of the GPU once (again after a driver update), and pass the GPU by its CDI name. `--gpus all` is not enough: it leaves out files NVIDIA's Vulkan driver needs, and the server then falls back to the CPU.
+
+```bash
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+docker run -p 8880:8880 --device nvidia.com/gpu=all -e PTTS_LANG=en ghcr.io/gradium-ai/ptts-openai-server:latest-vulkan
+```
+
+If no GPU starts, the server logs `vulkan failed to start, running on the CPU instead` and runs there, slower than the CPU image would, since that one uses q8. Set `PTTS_DEVICE=vulkan` to stop at startup instead. To build it yourself: `docker build -f ptts-openai-server/Dockerfile --target vulkan -t ptts-openai-server:vulkan .`. In the Compose files, set `PTTS_IMAGE` to a `-vulkan` tag and `PTTS_QUANT=f32`, and add the GPU to the service: `devices: [/dev/dri]` with `group_add` set to the `render` group's ID, or `devices: [nvidia.com/gpu=all]` for NVIDIA.
+
 ## Build and run
 
 It needs two system libraries: libopus, and LAME 3.99 or later for MP3.
@@ -61,7 +79,7 @@ cargo run --release -p ptts-openai-server -- --model "$MODEL_DIR" --quant q8 --l
 
 It listens on `0.0.0.0:8880` (`--addr` to change it). There is no authentication, and each request can ask for up to 4096 characters of speech or 25 MB of audio. On a machine others can reach, bind to `--addr 127.0.0.1:8880` or put it behind a proxy that checks access. `--lang` is required to serve text-to-speech: it picks how numbers and symbols are spelled out. `--device auto` uses the GPU backend the binary was built with, if any, for both models; quantized weights such as `--quant q8` run on the CPU only. Graphon runs on CUDA with f32 weights, and on the CPU otherwise, as Graphlet always does. A checkpoint whose config lists conditioners, such as `duration_delta`, takes their values with `--condition duration_delta=0.3` (repeatable, or `PTTS_CONDITION=duration_delta=0.3,num_speakers=1` in the environment); those not given take their defaults. `--gain-db 3` (`PTTS_GAIN_DB=3`) makes the speech 3 dB louder, with a limiter that keeps peaks below -1 dBFS so nothing clips; a negative value makes it quieter. `--help` lists the rest.
 
-By default, one speech generation and one transcription run at a time, each direction counted apart. `--max-concurrent-requests N` (or `PTTS_MAX_CONCURRENT_REQUESTS=N`) sets a positive limit for each. Excess requests immediately receive HTTP 429 with OpenAI error code `server_busy`; retry when an active generation finishes. Slots are released after generation and worker cleanup, including after a disconnect or failure. Health, model, and voice endpoints remain available while generation is busy.
+By default, one speech generation and one transcription run at a time, each direction counted apart. `--max-concurrent-requests N` (or `PTTS_MAX_CONCURRENT_REQUESTS=N`) sets a positive limit for each. Excess requests immediately receive HTTP 429 with OpenAI error code `server_busy`; retry when an active generation finishes. Slots are released after generation and worker cleanup, including after a disconnect or failure. Health, model, and voice endpoints remain available while generation is busy. On CUDA, the server records a CUDA graph of the flow LM's step for each concurrent speech generation at startup, about 25 MB of GPU memory each, so that every generation replays one.
 
 ## The OpenAI-compatible API
 

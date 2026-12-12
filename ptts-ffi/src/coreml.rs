@@ -111,6 +111,14 @@ impl Engine {
         self.phonon.set_voice(load_voice(&self.dir, name)?)
     }
 
+    /// Not supported yet: a bundle's voices are projected by the exporter, and the bundle
+    /// carries no speaker projection to do it for a voice file such as the catalog's.
+    pub fn add_voice(&mut self, _name: &str, _path: &Path) -> Result<(), String> {
+        Err("adding a voice is not supported for Core ML bundles yet; export the bundle with \
+             the voice in the checkpoint's voices/ folder"
+            .into())
+    }
+
     /// Normalize text as `lang` from the next utterance on.
     pub fn set_language(&mut self, lang: &str) -> Result<(), String> {
         self.normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;
@@ -125,6 +133,15 @@ impl Engine {
     /// Seed the sampling from the next utterance on.
     pub fn set_seed(&mut self, seed: u64) {
         self.phonon.set_seed(seed);
+    }
+
+    /// The Core ML driver runs its own generation loop, which has no fade tail yet; turning it
+    /// off is accepted, since it is off.
+    pub fn set_fade_tail(&mut self, tail: Option<ptts::plan::FadeTail>) -> Result<(), String> {
+        match tail {
+            None => Ok(()),
+            Some(_) => Err("the fade tail is not supported by the Core ML engine".into()),
+        }
     }
 
     /// Split `text` into chunks the prefill graph takes.

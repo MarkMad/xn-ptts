@@ -6,17 +6,17 @@ import PackageDescription
 
 let package = Package(
     name: "ptts",
-    // iOS 18 / macOS 15: the models are Core ML 8 programs. Apple silicon only; the Neural
-    // Engine is what makes this fast.
-    platforms: [.iOS(.v18), .macOS(.v15)],
+    // iOS 18 / macOS 15 / visionOS 2: the models are Core ML 8 programs. Apple silicon only; the
+    // Neural Engine is what makes this fast.
+    platforms: [.iOS(.v18), .macOS(.v15), .visionOS(.v2)],
     products: [
         .library(name: "ptts", targets: ["PhononTTS"]),
     ],
     targets: [
         .binaryTarget(
             name: "PhononCore",
-            url: "https://github.com/gradium-ai/xn-ptts/releases/download/v0.8.2/PhononCore.xcframework.zip",
-            checksum: "ea48fc785660b4347b34bb19cab3ad7568217f9613f25baa44769e93969e154d"
+            url: "https://github.com/gradium-ai/xn-ptts/releases/download/v0.8.5/PhononCore.xcframework.zip",
+            checksum: "9a6ef5f2f6d14ecd8d0594aeae54b5bd17bde023c8e7e404425ecff20262c8f4"
         ),
         .target(
             name: "PhononTTS",
