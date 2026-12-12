@@ -256,9 +256,9 @@ Load the library with your language's usual way of calling C, and declare the ca
 `ptts.h`. In Flutter that is `dart:ffi`; in C#, `[DllImport("ptts_ffi")]`; in Unity, a native
 plugin; in Go, cgo. Three details matter in any language:
 
-- `ptts_speak`, `ptts_set_voice`, `ptts_set_language`, `ptts_set_temperature`,
-  `ptts_set_fade_tail`, `ptts_stt_push`, `ptts_stt_flush` and the audio callback use a C `bool`,
-  which is one byte. JNA's `Boolean` and C#'s default `bool` are four bytes, and misread it.
+- `ptts_speak`, `ptts_set_voice`, `ptts_add_voice`, `ptts_set_language`,
+  `ptts_set_temperature`, `ptts_set_fade_tail`, `ptts_stt_push`, `ptts_stt_flush` and the audio
+  callback use a C `bool`, which is one byte. JNA's `Boolean` and C#'s default `bool` are four bytes, and misread it.
   `ptts_set_seed` takes a 64-bit unsigned integer.
 - `size_t`, in `PttsResult`, the audio callback and the `ptts_stt_` calls, is the size of a
   pointer. Map it to an unsigned
