@@ -65,7 +65,9 @@ pub use crate::plan::FadeTail;
 use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
-use crate::tts_model::{MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState};
+use crate::tts_model::{
+    MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState, VOICE_CONDITIONER,
+};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
@@ -333,11 +335,19 @@ fn resolve(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
 }
 
 /// A registered voice: the conditioning embedding, plus the encoding of
-/// equal-length silence when the model needs one for CFG.
+/// equal-length silence when the model needs one for CFG. A built-in voice with no prompt has an
+/// empty embedding and is its `conditions` alone.
 struct Voice<Q: BackendQ> {
     emb: Tensor<Q::T, Q::B>,
     null_emb: Option<Tensor<Q::T, Q::B>>,
     conditions: Option<Tensor<Q::T, Q::B>>,
+}
+
+/// The built-in voice a [`VOICE_CONDITIONER`] value given as a condition names, which a request
+/// that names no voice then speaks in: a built-in voice's own conditions win over those given.
+fn conditioned_voice(cfg: &TTSConfig, given: &HashMap<String, String>) -> Option<String> {
+    let value = given.get(VOICE_CONDITIONER)?;
+    cfg.voices.iter().any(|v| v.name == *value).then(|| value.clone())
 }
 
 /// A loaded model, with the weight format fixed at compile time. Always reached through
@@ -349,6 +359,9 @@ struct SynthOf<Q: BackendQ> {
     mimi_enc: Option<MimiEnc<Q>>,
     cfg: TTSConfig,
     voices: BTreeMap<String, Voice<Q>>,
+    /// Other names of registered voices, see [`SynthApi::add_voice_alias`]. A voice registered
+    /// under the same name wins.
+    aliases: BTreeMap<String, String>,
     defaults: Defaults,
     /// How every request's text is normalized. See [`SynthBuilder::new`].
     normalize: Normalize,
@@ -454,7 +467,9 @@ impl<Q: BackendQ> SynthOf<Q> {
     fn voice_for(&self, name: Option<&str>) -> Result<Option<(&str, &Voice<Q>)>> {
         let default = if name.is_none() { self.default_voice() } else { None };
         let Some(name) = name.or(default.as_deref()) else { return Ok(None) };
-        match self.voices.get_key_value(name) {
+        let found = self.voices.get_key_value(name);
+        let found = found.or_else(|| self.voices.get_key_value(self.aliases.get(name)?));
+        match found {
             Some((name, voice)) => Ok(Some((name.as_str(), voice))),
             None => Err(Error::UnknownVoice { name: name.to_string(), known: self.voices() }),
         }
@@ -472,18 +487,24 @@ impl<Q: BackendQ> SynthOf<Q> {
         seq_budget: usize,
         cfg_coef: Option<f32>,
     ) -> Result<(TTSState<Q>, Option<(f32, TTSState<Q>)>)> {
-        let Some((name, voice)) = self.voice_for(voice)? else {
-            let mut state = self.unprompted_state(seq_budget)?;
-            state.flow_lm_state.conditions = self.conditions.clone();
-            let cfg_state = match cfg_coef {
-                None => None,
-                Some(coef) => {
-                    let mut null_state = self.unprompted_state(seq_budget)?;
-                    null_state.flow_lm_state.conditions = self.conditions.clone();
-                    Some((coef, null_state))
-                }
-            };
-            return Ok((state, cfg_state));
+        let (name, voice) = match self.voice_for(voice)? {
+            Some((name, voice)) if voice.emb.dim(1usize)? > 0 => (name, voice),
+            // No voice, or one with no prompt: nothing to prime, only conditions to set.
+            voice => {
+                let conditions = voice.and_then(|(_, v)| v.conditions.clone());
+                let conditions = conditions.or_else(|| self.conditions.clone());
+                let mut state = self.unprompted_state(seq_budget)?;
+                state.flow_lm_state.conditions = conditions.clone();
+                let cfg_state = match cfg_coef {
+                    None => None,
+                    Some(coef) => {
+                        let mut null_state = self.unprompted_state(seq_budget)?;
+                        null_state.flow_lm_state.conditions = conditions;
+                        Some((coef, null_state))
+                    }
+                };
+                return Ok((state, cfg_state));
+            }
         };
 
         let frames = self.model.voice_prompt_len(voice.emb.dim(1usize)?);
@@ -529,7 +550,7 @@ impl<Q: BackendQ> SynthOf<Q> {
     }
 
     fn closed_voices(&self) -> bool {
-        self.cfg.voices.iter().any(|v| !v.conditions.is_empty())
+        self.cfg.closed_voices()
     }
 
     fn check_no_baked_voices(&self) -> Result<()> {
@@ -618,12 +639,27 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn voices(&self) -> Vec<String> {
-        self.voices.keys().cloned().collect()
+        let mut voices: Vec<String> =
+            self.voices.keys().chain(self.aliases.keys()).cloned().collect();
+        voices.sort();
+        voices.dedup();
+        voices
     }
 
     fn default_voice(&self) -> Option<String> {
-        let found = self.voices.get_key_value("default").or_else(|| self.voices.iter().next());
+        let built_in = self.cfg.voices.first().map(|v| v.name.as_str());
+        let found = (self.voices.get_key_value("default"))
+            .or_else(|| built_in.and_then(|name| self.voices.get_key_value(name)))
+            .or_else(|| self.voices.iter().next());
         self.defaults.voice.clone().or_else(|| found.map(|(name, _)| name.clone()))
+    }
+
+    fn add_voice_alias(&mut self, alias: &str, voice: &str) -> Result<()> {
+        if !self.voices.contains_key(voice) {
+            return Err(Error::UnknownVoice { name: voice.to_string(), known: self.voices() });
+        }
+        self.aliases.insert(alias.to_string(), voice.to_string());
+        Ok(())
     }
 
     fn supports_voice_cloning(&self) -> bool {
@@ -869,7 +905,7 @@ fn record_step_graphs<Q: BackendQ>(synth: &SynthOf<Q>, extra: usize) -> Vec<Step
 fn grow<Q: BackendQ>(prefix: &TTSState<Q>, seq_budget: usize) -> Result<TTSState<Q>> {
     let transformer_state = prefix.flow_lm_state.transformer_state.with_seq_budget(seq_budget)?;
     let conditions = prefix.flow_lm_state.conditions.clone();
-    Ok(TTSState { flow_lm_state: crate::flow_lm::FlowLMState { transformer_state, conditions } })
+    Ok(TTSState { flow_lm_state: crate::flow_lm::FlowLMState::new(transformer_state, conditions) })
 }
 
 /// Split `text` into chunks and work out the budgets for each, cutting any chunk of more than
@@ -1336,9 +1372,7 @@ fn decode_pcm<Q: BackendQ>(
     latent: &Tensor<Q::T, Q::B>,
     state: &mut crate::mimi::MimiDecoderState<f32, Q::B>,
 ) -> Result<Vec<f32>> {
-    Ok(model
-        .decode_latent(latent, state)
-        .and_then(|audio| audio.narrow(0, ..1)?.contiguous()?.to_vec())?)
+    Ok(model.decode_latent(latent, state).and_then(first_batch_pcm)?)
 }
 
 /// Fades in the chunk's start and runs the post-processing chain over `pcm`, one decoded block,
@@ -1420,9 +1454,9 @@ impl<'a, Q: BackendQ> Flow<'a, Q> {
         }
         let mut state = base.clone();
         let mut cfg_state = cfg_base.clone();
-        model.prompt_text(&mut state, tokens)?;
+        model.prompt_text_and_bos(&mut state, tokens)?;
         if let Some((_, null_state)) = cfg_state.as_mut() {
-            model.prompt_text_null(null_state)?;
+            model.prompt_text_null_and_bos(null_state)?;
         }
         Ok(Self::Own(state, cfg_state))
     }
@@ -1560,6 +1594,16 @@ fn run_backbone<Q: BackendQ>(
     Ok(())
 }
 
+/// Read back the first batch entry's PCM, skipping the redundant `narrow(0, ..1).contiguous()`
+/// copy (and Metal blit encoder switch) in the common `batch == 1` case.
+fn first_batch_pcm<B: Backend>(audio: Tensor<f32, B>) -> xn::Result<Vec<f32>> {
+    if audio.dim(0usize)? == 1 {
+        audio.to_vec()
+    } else {
+        audio.narrow(0, ..1)?.contiguous()?.to_vec()
+    }
+}
+
 /// Like [`run_backbone`], but decodes each frame immediately on the same thread instead of
 /// handing it to a second one over a channel -- see [`SynthOf::inline_decode`]. With nothing
 /// running concurrently there is no second thread to rendezvous with before the second step,
@@ -1592,15 +1636,58 @@ fn run_inline<Q: BackendQ>(
         // The last frame and the frames used, when EOS ended the chunk rather than its budget.
         let mut ended = None;
 
-        for used in 1..=chunk.frame_budget {
+        // One frame's audio, read back and post-processed, its raw audio kept for a fade tail.
+        let mut finish = |audio: Tensor<f32, Q::B>| -> Result<Vec<f32>> {
+            let mut pcm = first_batch_pcm(audio)?;
+            if fade_tail.is_some() {
+                keep_last_frame(&mut last_pcm, &pcm, 1);
+            }
+            finish_pcm(&mut pcm, &mut fade, &mut post, &mut skip);
+            Ok(pcm)
+        };
+        let async_dev = model.device().is_async();
+        let mut pending: Option<(_, FrameEos<Q>)> = None;
+
+        for step in 0..chunk.frame_budget {
             let (next, frame_eos) = flow.step(model, prev.as_ref(), &mut rng)?;
-            let pcm = decode_pcm(model, &next, &mut mimi_state).map(|mut pcm| {
-                if fade_tail.is_some() {
-                    keep_last_frame(&mut last_pcm, &pcm, 1);
+            let audio_res = model.decode_latent(&next, &mut mimi_state);
+            if async_dev {
+                model.device().flush_async();
+            }
+
+            // If the previous frame was deferred so this frame could be queued ahead of its
+            // readback, drain and emit that previous frame now while this frame runs on the GPU.
+            // A frame is only deferred when its EOS cannot stop the chunk, so a deferred frame
+            // never ends it and `ended` is only set below.
+            if let Some((prev_audio, prev_eos)) = pending.take() {
+                let pcm = finish(prev_audio);
+                let failed = pcm.is_err();
+                if pcm_tx.send(pcm).is_err() || failed {
+                    return Ok(());
                 }
-                finish_pcm(&mut pcm, &mut fade, &mut post, &mut skip);
-                pcm
-            });
+                if eos.should_stop(prev_eos.resolve(model)?) {
+                    break;
+                }
+            }
+
+            let audio = match audio_res {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = pcm_tx.send(Err(Error::from(e)));
+                    return Ok(());
+                }
+            };
+            prev = Some(next);
+
+            // Emit frame 0 immediately to keep TTFA minimal; on subsequent frames, overlap
+            // recording the guaranteed next frame before blocking on this frame's readback.
+            if async_dev && step >= 1 && step + 1 < chunk.frame_budget && eos.has_guaranteed_next()
+            {
+                pending = Some((audio, frame_eos));
+                continue;
+            }
+
+            let pcm = finish(audio);
             let failed = pcm.is_err();
             // A closed channel means the consumer went away; stop quietly and let the caller
             // report any error of its own.
@@ -1610,10 +1697,16 @@ fn run_inline<Q: BackendQ>(
             // Without guidance the eos logit is read back after the frame's audio, so the frame
             // waits on the device once instead of twice.
             if eos.should_stop(frame_eos.resolve(model)?) {
-                ended = Some((next, used));
+                ended = prev.take().map(|last| (last, step + 1));
                 break;
             }
-            prev = Some(next);
+        }
+        if let Some((prev_audio, _)) = pending.take() {
+            let pcm = finish(prev_audio);
+            let failed = pcm.is_err();
+            if pcm_tx.send(pcm).is_err() || failed {
+                return Ok(());
+            }
         }
         // As in `run_backbone`: the fade tail's frames only after an ending still sounding, all
         // of them, then judged together, so both paths draw the same noise.
@@ -1803,7 +1896,7 @@ impl SynthBuilder {
         normalize: impl Into<Normalize>,
     ) -> Self {
         Self {
-            config,
+            config: config.with_table_voices(),
             weights: weights.into(),
             normalize: normalize.into(),
             tokenizer_file: None,
@@ -2113,9 +2206,13 @@ impl SynthBuilder {
             mimi_enc,
             cfg: config,
             voices: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             primed: Mutex::new(Recent::new()),
             defaults: Defaults {
-                voice: self.voice.clone(),
+                voice: self
+                    .voice
+                    .clone()
+                    .or_else(|| conditioned_voice(&self.config, &self.conditions)),
                 temperature: self.temperature,
                 seed: self.seed,
                 cfg_coef: self.cfg_coef,
@@ -2131,9 +2228,14 @@ impl SynthBuilder {
         };
 
         for (name, emb) in baked_voices {
-            synth
-                .voices
-                .insert(name, Voice { emb: emb.to::<Q::T>()?, null_emb: None, conditions: None });
+            // A voice without a prompt has no frames, and some backends cannot convert an empty
+            // tensor.
+            let emb = if emb.elem_count() == 0 {
+                Tensor::zeros(emb.dims().to_vec(), emb.device())?
+            } else {
+                emb.to::<Q::T>()?
+            };
+            synth.voices.insert(name, Voice { emb, null_emb: None, conditions: None });
         }
         synth.set_conditions(self.conditions.clone())?;
         for (name, path) in self.voices.iter() {
@@ -2212,10 +2314,16 @@ pub trait SynthApi: sealed::Sealed + Send + Sync {
     fn languages(&self) -> &[String];
 
     /// The voice a request that names none speaks in: the builder's [`SynthBuilder::voice`],
-    /// else `default` (a checkpoint's own `default-voice.safetensors`), else the first by name.
-    /// Decided per request, so a voice registered after the build counts. `None` when there
-    /// are no voices, and generation is then unconditioned.
+    /// else `default` (a checkpoint's own `default-voice.safetensors`), else the first voice
+    /// the config lists (see [`TTSConfig::table_voices`]), else the first by name. Decided per
+    /// request, so a voice registered after the build counts. `None` when there are no voices,
+    /// and generation is then unconditioned.
     fn default_voice(&self) -> Option<String>;
+
+    /// Speak `voice`, a registered voice, under the name `alias` as well, such as a built-in
+    /// voice under its name in a voice catalog. [`Self::voices`] lists it; a voice registered
+    /// under the same name wins.
+    fn add_voice_alias(&mut self, alias: &str, voice: &str) -> Result<()>;
 
     /// True if this checkpoint carries a speaker encoder, which voice cloning
     /// from raw audio requires.

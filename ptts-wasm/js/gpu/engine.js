@@ -17,14 +17,16 @@
 //              also writes the new key and value (f16 cache), the out-projection GEMV merging
 //              the attention splits, LayerNorm-fused FC1 and FC2; then the flow head (the
 //              conditioning GEMV, one GEMV for all the adaLN modulations, the noise drawn on the
-//              GPU into the input projection, two GEMVs per residual block, the final layer)
-//              and a finish kernel (EOS logit, state update, next input row). 6 x 5 + 17 = 47
-//              dispatches for the 6-layer model, 62 for the 9-layer one.
+//              GPU into the input projection, two GEMVs per residual block) and a fused finish
+//              kernel (final layer + EOS logit, state update, next input row). 6 x 5 + 16 = 46
+//              dispatches for the 6-layer model, 61 for the 9-layer one.
 //   prompt     a voice's or a chunk's rows through every layer at once: LayerNorm, GEMMs (q8
 //              weights), RoPE with the f16 cache write, causal attention over the cache, 8 per
 //              layer, then one that advances the position: 49 (6 layers) or 73 (9), however
 //              many rows the prompt has.
-//   codecC     one chunk of C = 1, 2, 4 or 8 frames through Mimi: 29 dispatches (codec.js).
+//   codecC     one chunk of C = 1, 2, 4 or 8 frames through Mimi: 29 dispatches for the
+//              original two-layer decoder transformer, 8 more per layer and one for the input
+//              projection of a narrower one (codec.js).
 //
 // State buffer (`st`, 16 u32, slots in kernels.js `ST`)
 //
@@ -44,7 +46,7 @@
 //
 // Submit pipeline (speakChunk and `ChunkRun` below)
 //
-//   A chunk is a series of submits, up to IN_FLIGHT = 3 of them on the queue at once. Each one
+//   A chunk is a series of submits, up to IN_FLIGHT = 2 of them on the queue at once. Each one
 //   records the LM steps of exactly the frames it decodes, so no decode reads a latent before
 //   its step has run, then that codec chunk, then copies the state (64 bytes) and the chunk's
 //   PCM into a readback buffer of its own, which is then mapped. The first submit also copies
@@ -83,9 +85,8 @@ import { GpuCodec, CHUNKS, FRAME, fadeIn } from './codec.js';
 import { ST, ST_WORDS } from './kernels.js';
 import { DispatchBuilder } from './dispatch.js';
 import { unsupportedConfig, unsupportedWeights } from './support.js';
-const D = 512;
 /** Submits a chunk keeps on the queue at once. */
-const IN_FLIGHT = 3;
+const IN_FLIGHT = 2;
 /** A readback holds the state words, then the PCM of up to the largest codec chunk. */
 const STATE_BYTES = ST_WORDS * 4;
 const READBACK_BYTES = STATE_BYTES + CHUNKS[CHUNKS.length - 1] * FRAME * 4;
@@ -112,8 +113,9 @@ export class GpuEngine {
     const W = device.createBuffer({ label: 'weights', size: words.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(W, 0, words);
     device.queue.writeBuffer(W, w.top.cond * 4, conditions);
-    const lm = new GpuLM(device, w, W, { subgroups, eosThreshold: config.eos_threshold ?? 4, layers: config.flow_lm.num_layers });
-    const codec = new GpuCodec(lm, w.codec, { subgroups });
+    const dp4a = globalThis.navigator?.gpu?.wgslLanguageFeatures?.has('packed_4x8_integer_dot_product') ?? false;
+    const lm = new GpuLM(device, w, W, { subgroups, dp4a, eosThreshold: config.eos_threshold ?? 4, flowLm: config.flow_lm });
+    const codec = new GpuCodec(lm, w.codec, { subgroups, mimi: config.mimi });
     const b = new DispatchBuilder(device);
     lm.addLists(b);
     codec.addLists(b);
@@ -130,6 +132,9 @@ export class GpuEngine {
     this.codec = codec;
     this.x0 = lm.inputRow(w.host.bos, conditions);
     this.voices = [];
+    // Voice index currently resident in lm.KC/lm.VC[0..frames), or -1 if none/invalidated.
+    this.cachedVoice = -1;
+    this.cposWord = new Uint32Array(1);
     // One per submit in flight. Every chunk unmaps them all before it returns.
     this.readbacks = Array.from({ length: IN_FLIGHT }, () =>
       device.createBuffer({ label: 'readback', size: READBACK_BYTES, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
@@ -159,6 +164,7 @@ export class GpuEngine {
 
   async #addVoice(prompt) {
     const { lm, device } = this;
+    const D = lm.D;
     const frames = prompt.frames;
     if (frames > ROWS_MAX) throw new Error(`the voice prompt has ${frames} frames, more than the ${ROWS_MAX} the WebGPU engine takes`);
     if (prompt.kind === 'kv') {
@@ -178,13 +184,14 @@ export class GpuEngine {
         device.queue.writeBuffer(kv, (2 * l + 1) * bytesV, halves(prompt.v[l], frames * D));
       }
     } else {
+      this.cachedVoice = -1;
       device.queue.writeBuffer(lm.ROWS, 0, prompt.rows);
       device.queue.writeBuffer(lm.st, 0, lm.stateWords({ pos: 0, rows: frames }));
       const enc = device.createCommandEncoder();
       const pass = enc.beginComputePass();
       lm.encodePrompt(pass, frames);
       pass.end();
-      const layer = GpuLM.layerBytes();
+      const layer = lm.layerBytes();
       for (let l = 0; l < lm.layers; l++) {
         enc.copyBufferToBuffer(lm.KC, l * layer, kv, 2 * l * bytesV, bytesV);
         enc.copyBufferToBuffer(lm.VC, l * layer, kv, (2 * l + 1) * bytesV, bytesV);
@@ -193,11 +200,15 @@ export class GpuEngine {
     }
     await device.queue.onSubmittedWorkDone();
     this.voices.push({ kv, frames });
-    return this.voices.length - 1;
+    const idx = this.voices.length - 1;
+    // Prompt-based voice registration leaves its KV prefix in lm.KC/lm.VC[0..frames).
+    this.cachedVoice = prompt.kind === 'kv' ? this.cachedVoice : idx;
+    return idx;
   }
 
   /**
-   * Speaks one chunk of `Preparer.plan`: `{ tokens, framesAfterEos, frameBudget }`. `onAudio`
+   * Speaks one chunk of `Preparer.plan`: `{ tokens, framesAfterEos, frameBudget }`, in voice
+   * `voice` (an index from `addVoice`), or with no voice prompt when it is null. `onAudio`
    * gets each piece of PCM as it is read back. Resolves to `{ frames, cancelled }`, `frames`
    * being the frames delivered, once the chunk ends, at the end of speech or the frame budget,
    * or once `cancelled()` turns true.
@@ -208,18 +219,19 @@ export class GpuEngine {
 
   async #speakChunk(chunk, { voice, seed, temperature, onAudio, cancelled }) {
     const { device, lm } = this;
-    const v = this.voices[voice];
+    const v = voice === null ? NO_VOICE : this.voices[voice];
     if (!v) throw new Error(`unknown voice index ${voice}`);
     const n = chunk.tokens.length;
     if (n > ROWS_MAX) throw new Error(`a chunk of ${n} tokens is more than the ${ROWS_MAX} the WebGPU engine prompts at once`);
     const maxFrames = Math.min(chunk.frameBudget, F_MAX, S_MAX - v.frames - n - 1);
     const table = this.w.host.embed;
+    const D = lm.D;
     const rows = new Float32Array(Math.max(1, n) * D);
     chunk.tokens.forEach((id, r) => rows.set(table.subarray(id * D, id * D + D), r * D));
     device.queue.writeBuffer(lm.ROWS, 0, rows);
     device.queue.writeBuffer(lm.X, 0, this.x0);
     device.queue.writeBuffer(lm.st, 0, lm.stateWords({ pos: v.frames, rows: n, seed, temperature, after: chunk.framesAfterEos, limit: maxFrames }));
-    return new ChunkRun(this, { voice: v, tokens: n, maxFrames, onAudio, cancelled }).run();
+    return new ChunkRun(this, { voiceIndex: voice, voice: v, tokens: n, maxFrames, onAudio, cancelled }).run();
   }
 }
 
@@ -240,8 +252,9 @@ class ChunkRun {
   /** Submits on the queue, oldest first: `{ buffer, mapped, first, frames, bytes }`. */
   flight = [];
 
-  constructor(engine, { voice, tokens, maxFrames, onAudio, cancelled }) {
+  constructor(engine, { voiceIndex, voice, tokens, maxFrames, onAudio, cancelled }) {
     this.engine = engine;
+    this.voiceIndex = voiceIndex;
     this.voice = voice;
     this.tokens = tokens;
     this.maxFrames = maxFrames;
@@ -296,8 +309,11 @@ class ChunkRun {
     pass.end();
     enc.copyBufferToBuffer(lm.st, 0, buffer, 0, STATE_BYTES);
     enc.copyBufferToBuffer(codec.audio, 0, buffer, STATE_BYTES, frames * FRAME * 4);
-    // The decode's first frame: on the queue behind the earlier submits, which have read theirs.
-    device.queue.writeBuffer(lm.st, ST.cpos * 4, new Uint32Array([first]));
+    // The decode's first frame: on the queue behind earlier submits; submit 0 already has cpos=0.
+    if (first > 0) {
+      this.engine.cposWord[0] = first;
+      device.queue.writeBuffer(lm.st, ST.cpos * 4, this.engine.cposWord);
+    }
     device.queue.submit([enc.finish()]);
     const mapped = buffer.mapAsync(GPUMapMode.READ, 0, bytes);
     // Awaited in turn by `run`; this only keeps one left behind by an error from being reported.
@@ -312,13 +328,18 @@ class ChunkRun {
   #start(enc) {
     const { lm, codec } = this.engine;
     const { kv, frames } = this.voice;
-    const bytes = frames * D * 2;
-    const layer = GpuLM.layerBytes();
-    if (bytes > 0) {
+    const bytes = frames * lm.D * 2;
+    const layer = lm.layerBytes();
+    // Text prompt and decode steps only write at positions >= v.frames, so the voice's KV prefix
+    // stays intact in lm.KC/lm.VC across chunks using the same voice. With no voice they write
+    // from position 0, over whichever voice was there.
+    if (this.voiceIndex === null) this.engine.cachedVoice = -1;
+    else if (bytes > 0 && this.engine.cachedVoice !== this.voiceIndex) {
       for (let l = 0; l < lm.layers; l++) {
         enc.copyBufferToBuffer(kv, 2 * l * bytes, lm.KC, l * layer, bytes);
         enc.copyBufferToBuffer(kv, (2 * l + 1) * bytes, lm.VC, l * layer, bytes);
       }
+      this.engine.cachedVoice = this.voiceIndex;
     }
     codec.reset(enc);
   }
@@ -368,6 +389,9 @@ class ChunkRun {
     else if (st[ST.stop] !== 0) this.keep = Math.min(st[ST.frame], this.maxFrames);
   }
 }
+
+/** A chunk without a voice prompt: its text starts the cache. */
+const NO_VOICE = { kv: null, frames: 0 };
 
 /** f32 values as packed f16 pairs. */
 function halves(f, n) {

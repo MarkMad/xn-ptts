@@ -14,10 +14,8 @@ import { GGML, tensorBytes } from './gguf.js';
 const f32buf = new Float32Array(1);
 const u32buf = new Uint32Array(f32buf.buffer);
 
-/** f32 -> f16 bits, round to nearest even. */
-export function toHalf(v) {
-  f32buf[0] = v;
-  const x = u32buf[0];
+/** f32 bit pattern -> f16 bits, round to nearest even. */
+function f32BitsToHalf(x) {
   const sign = (x >>> 16) & 0x8000;
   const e = (x >>> 23) & 0xff;
   let man = x & 0x7fffff;
@@ -30,6 +28,12 @@ export function toHalf(v) {
     return sign | ((man + 0xfff + ((man >>> 13) & 1)) >>> 13);
   }
   return sign | ((exp << 10) + ((man + 0xfff + ((man >>> 13) & 1)) >>> 13));
+}
+
+/** f32 -> f16 bits, round to nearest even. */
+export function toHalf(v) {
+  f32buf[0] = v;
+  return f32BitsToHalf(u32buf[0]);
 }
 
 export function fromHalf(h) {
@@ -89,8 +93,13 @@ class Blob {
   }
   f32(v) { return this.push(new Uint32Array(new Float32Array(v).buffer)); }
   f16(m) {
-    const w = new Uint32Array(Math.ceil(m.length / 2));
-    for (let i = 0; i < m.length; i += 2) w[i >> 1] = (toHalf(m[i]) | ((i + 1 < m.length ? toHalf(m[i + 1]) : 0) << 16)) >>> 0;
+    const f = m instanceof Float32Array ? m : new Float32Array(m);
+    const u = new Uint32Array(f.buffer, f.byteOffset, f.length);
+    const len = u.length;
+    const w = new Uint32Array((len + 1) >> 1);
+    const even = len & ~1;
+    for (let i = 0; i < even; i += 2) w[i >> 1] = (f32BitsToHalf(u[i]) | (f32BitsToHalf(u[i + 1]) << 16)) >>> 0;
+    if (even < len) w[even >> 1] = f32BitsToHalf(u[even]) >>> 0;
     return { wo: this.push(w) / 4 };
   }
   /** A q8_0 tensor's 34-byte blocks split into int8 words and f16 scale pairs. */
@@ -157,9 +166,12 @@ export function buildWeights(g, cfg) {
     });
   }
   const fn = 'flow_lm.flow_net';
-  const temb = timeEmbedding(g, fl.time_rms_norm ?? 'rms_var');
+  // An LSD head is conditioned on its step's times as well; a drifting head on the LM alone.
+  const lsd = (fl.flow_type ?? 'lsd') === 'lsd';
+  const temb = lsd ? timeEmbedding(g, fl.time_rms_norm ?? 'rms_var') : null;
+  const condBias = T(`${fn}.cond_embed.bias`);
   const flow = {
-    cond: { ...b.f16(T(`${fn}.cond_embed.weight`)), bo: b.f32(T(`${fn}.cond_embed.bias`).map((v, i) => v + temb[i])) },
+    cond: { ...b.f16(T(`${fn}.cond_embed.weight`)), bo: b.f32(temb ? condBias.map((v, i) => v + temb[i]) : condBias) },
     inproj: { ...b.f16(T(`${fn}.input_proj.weight`)), bo: b.f32(T(`${fn}.input_proj.bias`)) },
     blocks: [],
   };
@@ -174,7 +186,7 @@ export function buildWeights(g, cfg) {
     });
   }
   adaW.push(T(`${fn}.final_layer.adaLN_modulation.1.weight`)); adaB.push(T(`${fn}.final_layer.adaLN_modulation.1.bias`));
-  // The six blocks' modulations and the final layer's in one [10240][512] GEMV.
+  // Every block's modulations and the final layer's in one GEMV, [(3 depth + 2) F][F].
   flow.ada = { ...b.f16(cat(...adaW)), bo: b.f32(cat(...adaB)), rows: adaB.reduce((n, a) => n + a.length, 0) };
   flow.final = { ...b.f16(T(`${fn}.final_layer.linear.weight`)), bo: b.f32(T(`${fn}.final_layer.linear.bias`)) };
   const top = {
@@ -189,9 +201,33 @@ export function buildWeights(g, cfg) {
     bos: T('flow_lm.bos_emb'),
     inLinear: T('flow_lm.input_linear.weight'),
     // The text table, row = token id: a prompt's text rows are looked up on the host.
-    embed: T('flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight'),
+    embed: textTable(g, fl.d_model),
   };
   return { layers, flow, top, codec, host, blob: b };
+}
+
+/**
+ * The text table, `[rows][d_model]`. A table narrower than the model (`lut_dim`) is projected
+ * once here, as `LUTConditioner::load` does, so a prompt's rows are still a lookup.
+ */
+export function textTable(g, D) {
+  const p = 'flow_lm.condition_provider.conditioners.transcript_in_segment';
+  const embed = tensorF32(g, `${p}.embed.weight`);
+  if (!g.tensors.has(`${p}.output_proj.weight`)) return embed;
+  const w = tensorF32(g, `${p}.output_proj.weight`);
+  const L = w.length / D;
+  if (!Number.isInteger(L) || embed.length % L !== 0) throw new Error(`${p}: an output projection of ${w.length} values does not map rows of ${embed.length} to ${D}`);
+  const bias = g.tensors.has(`${p}.output_proj.bias`) ? tensorF32(g, `${p}.output_proj.bias`) : new Float32Array(D);
+  const rows = embed.length / L;
+  const out = new Float32Array(rows * D);
+  for (let r = 0; r < rows; r++) {
+    for (let n = 0; n < D; n++) {
+      let a = bias[n];
+      for (let k = 0; k < L; k++) a += w[n * L + k] * embed[r * L + k];
+      out[r * D + n] = a;
+    }
+  }
+  return out;
 }
 
 /**
@@ -239,8 +275,13 @@ function buildCodec(g, b, cfg) {
     });
   }
   const d = 'mimi.decoder.model';
+  // A decoder transformer narrower than the latents takes them through a projection first.
+  const inProj = 'mimi.decoder_transformer.input_proj';
   return {
     quant: b.f16(T('mimi.quantizer.output_proj.weight')),
+    inProj: m.transformer_d_model !== m.dimension
+      ? { ...b.f16(T(`${inProj}.weight`)), bo: g.tensors.has(`${inProj}.bias`) ? b.f32(T(`${inProj}.bias`)) : null }
+      : null,
     up: b.f32(T('mimi.upsample.convtr.convtr.weight')),
     embStd: b.f32(T('flow_lm.emb_std')), embMean: b.f32(T('flow_lm.emb_mean')),
     layers,
